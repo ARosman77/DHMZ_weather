@@ -147,7 +147,21 @@ class DHMZWeather(DHMZEntity, WeatherEntity):
     @property
     def condition(self):
         """Return the condition at specified location."""
-        return self.coordinator.data.current_condition(self._location)
+        condition = self.coordinator.data.current_condition(self._location)
+        if condition is not None:
+            return condition
+        # Some stations report no symbol: use the nearest forecast step instead.
+        now = datetime.now(timezone.utc)
+        steps = zip(
+            self.coordinator.data.fc_list_of_dates(self._region),
+            self.coordinator.data.fc_list_of_condtions(self._region),
+        )
+        nearest = min(
+            steps,
+            key=lambda step: abs(datetime.fromisoformat(step[0]) - now),
+            default=None,
+        )
+        return None if nearest is None else nearest[1]
 
     @property
     def native_temperature(self):
@@ -302,8 +316,8 @@ class DHMZWeather(DHMZEntity, WeatherEntity):
         # find sutable forecasts
         for same_dates_fc in _forecasts_by_dates:
             # calculate daily min / max temperature
-            min_temp = min(int(i[ATTR_FORECAST_NATIVE_TEMP]) for i in same_dates_fc)
-            max_temp = max(int(i[ATTR_FORECAST_NATIVE_TEMP]) for i in same_dates_fc)
+            min_temp = min(float(i[ATTR_FORECAST_NATIVE_TEMP]) for i in same_dates_fc)
+            max_temp = max(float(i[ATTR_FORECAST_NATIVE_TEMP]) for i in same_dates_fc)
             # pick forecast closest to 12:00
             test_date = datetime.combine(
                 datetime.fromisoformat(same_dates_fc[0][ATTR_FORECAST_TIME]).date(),
