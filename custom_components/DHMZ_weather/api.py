@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import asyncio
 import socket
@@ -11,6 +12,25 @@ import aiohttp
 import async_timeout
 
 from .const import LOGGER
+
+TIME_ZONE = ZoneInfo("Europe/Zagreb")
+NUMERIC_DATA = ("Temp", "Vlaga", "Tlak", "VjetarBrzina")
+
+
+def _to_float(value: str | None) -> float | None:
+    """Convert DHMZ values such as ' 4.6', '904.6*' or '-' to a number."""
+    if value is None:
+        return None
+    try:
+        return float(value.strip().rstrip("*"))
+    except ValueError:
+        return None
+
+
+def _local_time(value: str, date_format: str) -> str:
+    """Parse Croatian local time, including summer/winter offset."""
+    return datetime.strptime(value, date_format).replace(tzinfo=TIME_ZONE).isoformat()
+
 
 CONDITION_CLASSES = {
     "clear-night": ["1n"],
@@ -80,7 +100,7 @@ CONDITION_CLASSES = {
         "34n",
         "35n",
     ],
-    "sunny": ["1", "-"],
+    "sunny": ["1"],
     "windy": [],
     "windy-variant": [],
     "exceptional": [],
@@ -201,10 +221,10 @@ class DHMZMeteoData:
                     for count, data in enumerate(meteo_sea_data):
                         if count > 0:
                             list_of_hours.append(
-                                datetime.strptime(
-                                    (sea_data_date + " " + data.text + ":00 +0200"),
-                                    "%d.%m.%Y %H:%M %z",
-                                ).isoformat()
+                                _local_time(
+                                    sea_data_date + " " + data.text + ":00",
+                                    "%d.%m.%Y %H:%M",
+                                )
                             )
             # LOGGER.debug("list_of_hours: %s", list_of_hours)
             # LOGGER.debug("All data: %s", self._meteo_sea_data_all)
@@ -212,7 +232,7 @@ class DHMZMeteoData:
             # log error, but don't fill data, should return None for all data
             LOGGER.error("Parse Error processing https://vrijeme.hr/more_n.xml")
 
-        # 3 Days forecast data processing -> _meteo_fc_data_all
+        # 7 days forecast data processing -> _meteo_fc_data_all
         try:
             root = ET.fromstring(forecast_data_3d)
             for meteo_parent in root.findall("grad"):
@@ -228,7 +248,7 @@ class DHMZMeteoData:
         except ET.ParseError:
             # log error, but don't fill data, should return None for all data
             LOGGER.error(
-                "Parse Error processing https://prognoza.hr/tri/3d_graf_i_simboli.xml"
+                "Parse Error processing https://meteo.hr/7d_graf_i_simboli.xml"
             )
 
     def current_temperature(self, location: str) -> str:
@@ -237,8 +257,7 @@ class DHMZMeteoData:
 
     def current_humidity(self, location: str) -> float:
         """Return humidity of the location."""
-        humidity = self.current_meteo_data(location, "Vlaga")
-        return float(humidity) if humidity else None
+        return self.current_meteo_data(location, "Vlaga")
 
     def current_air_pressure(self, location: str) -> str:
         """Return air pressure of the location."""
@@ -246,6 +265,8 @@ class DHMZMeteoData:
 
     def _decode_meteo_condition(self, description: str) -> str:
         """Decode meteo condition to home assistant condition."""
+        if description is None or description.strip() in ("", "-"):
+            return None
         try:
             s_ret = [k for k, v in CONDITION_CLASSES.items() if description in v][0]
             return s_ret
@@ -262,12 +283,11 @@ class DHMZMeteoData:
     def current_wind_direction(self, location: str) -> str:
         """Return current wind direction."""
         wind_dir = self.current_meteo_data(location, "VjetarSmjer")
-        return str(wind_dir) if wind_dir else None
+        return wind_dir if wind_dir and wind_dir != "-" else None
 
     def current_wind_speed(self, location: str) -> float:
         """Return current wind speed."""
-        wind_speed = self.current_meteo_data(location, "VjetarBrzina")
-        return float(wind_speed) if wind_speed else None
+        return self.current_meteo_data(location, "VjetarBrzina")
 
     # def current_precipitation(self, location: str) -> float:
     #    """Return current precipitation."""
@@ -285,7 +305,10 @@ class DHMZMeteoData:
             (item for item in self._meteo_data_all if item["GradIme"] == location),
             None,
         )
-        return None if meteo_data_location is None else meteo_data_location[data_type]
+        if meteo_data_location is None:
+            return None
+        value = meteo_data_location.get(data_type)
+        return _to_float(value) if data_type in NUMERIC_DATA else value
 
     def current_sea_temp_data(self, location: str, data_type: str) -> str:
         """Return sea temperature of the location."""
@@ -293,8 +316,10 @@ class DHMZMeteoData:
             (item for item in self._meteo_sea_data_all if item["Postaja"] == location),
             None,
         )
-        # LOGGER.debug("current_sea_temp_data: %s", meteo_data_location[data_type])
-        return None if meteo_data_location is None else meteo_data_location[data_type]
+        if meteo_data_location is None:
+            return None
+        value = meteo_data_location.get(data_type)
+        return _to_float(value) if data_type == "Termin" else value
 
     def list_of_locations(self) -> list:
         """Return list of possible locations."""
@@ -328,12 +353,10 @@ class DHMZMeteoData:
         list_of_dates = self.fc_list_of_meteo_data(region, "datum")
         list_of_times = self.fc_list_of_meteo_data(region, "sat")
         for date in zip(list_of_dates, list_of_times):
-            raw_list_of_dates.append(date[0] + " " + date[1] + ":00 +0200")
+            raw_list_of_dates.append(date[0] + " " + date[1] + ":00")
         # LOGGER.debug("ListOfDates: %s", str(raw_list_of_dates))
         for date in raw_list_of_dates:
-            decoded_dates.append(
-                datetime.strptime(date, "%d.%m.%Y. %H:%M %z").isoformat()
-            )
+            decoded_dates.append(_local_time(date, "%d.%m.%Y. %H:%M"))
         # LOGGER.debug("ListOfDecodedDates: %s", str(decoded_dates))
         return decoded_dates
 
@@ -410,7 +433,7 @@ class DHMZApiClient:
         )
         meteo_forecast_xml = await self._api_wrapper(
             method="get",
-            url="https://prognoza.hr/tri/3d_graf_i_simboli.xml",
+            url="https://meteo.hr/7d_graf_i_simboli.xml",
         )
         meteo_sea_temp_xml = await self._api_wrapper(
             method="get",
@@ -429,7 +452,7 @@ class DHMZApiClient:
     ) -> any:
         """Get information from the API."""
         try:
-            async with async_timeout.timeout(10):
+            async with async_timeout.timeout(60):
                 response = await self._session.request(
                     method=method,
                     url=url,
